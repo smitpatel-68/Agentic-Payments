@@ -1,0 +1,265 @@
+openapi: 3.0.3
+info:
+  title: Agentic Payments API
+  description: |
+    Submit payment intents and let the agent handle rail selection, 
+    execution, retry, and reconciliation autonomously.
+  version: 1.0.0
+  contact:
+    name: Payments Platform Team
+
+servers:
+  - url: https://api.yourcompany.com/v1
+    description: Production
+  - url: https://sandbox.api.yourcompany.com/v1
+    description: Sandbox
+
+paths:
+  /agent/payments:
+    post:
+      summary: Submit a payment intent
+      description: |
+        Submit a payment intent to the agent. The agent will evaluate compliance,
+        select the optimal rail, execute, and reconcile — returning status updates
+        via webhook or polling.
+      operationId: createPaymentIntent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentIntentRequest'
+            example:
+              idempotency_key: "inv_2025_03_15_001"
+              amount:
+                value: 4200.00
+                currency: "USD"
+              beneficiary:
+                name: "Acme Supplies Ltd"
+                account_type: "bank"
+                bank_account:
+                  account_number: "1234567890"
+                  routing_code: "BPIIPHMMXXX"
+                  country: "PH"
+              merchant_preferences:
+                max_fee_usd: 25.00
+                settlement_sla_hours: 4
+              metadata:
+                invoice_id: "INV-2025-0342"
+                reference: "March supplies payment"
+      responses:
+        '202':
+          description: Payment intent accepted. Agent processing begins asynchronously.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentIntentResponse'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Compliance block — sanctions or AML rejection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceError'
+
+  /agent/payments/{payment_intent_id}:
+    get:
+      summary: Get payment intent status
+      operationId: getPaymentIntent
+      parameters:
+        - name: payment_intent_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment intent details with current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentIntentDetail'
+
+  /agent/payments/{payment_intent_id}/override:
+    post:
+      summary: Override agent decision (human-in-the-loop)
+      description: |
+        Force the agent to use a specific rail, or approve/reject 
+        a flagged transaction requiring human review.
+      operationId: overridePaymentIntent
+      parameters:
+        - name: payment_intent_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OverrideRequest'
+
+components:
+  schemas:
+    PaymentIntentRequest:
+      type: object
+      required: [idempotency_key, amount, beneficiary]
+      properties:
+        idempotency_key:
+          type: string
+          description: Unique key to prevent duplicate payments
+        amount:
+          type: object
+          properties:
+            value:
+              type: number
+            currency:
+              type: string
+              enum: [USD, EUR, GBP, USDC, USDT]
+        beneficiary:
+          type: object
+          properties:
+            name:
+              type: string
+            account_type:
+              type: string
+              enum: [bank, crypto_wallet]
+            bank_account:
+              $ref: '#/components/schemas/BankAccount'
+            crypto_wallet:
+              $ref: '#/components/schemas/CryptoWallet'
+        merchant_preferences:
+          type: object
+          properties:
+            max_fee_usd:
+              type: number
+            settlement_sla_hours:
+              type: integer
+            preferred_rail:
+              type: string
+              enum: [SWIFT, SEPA, USDC_POLYGON, USDC_ETHEREUM, USDT_TRON, AUTO]
+              default: AUTO
+        metadata:
+          type: object
+          additionalProperties:
+            type: string
+
+    BankAccount:
+      type: object
+      properties:
+        account_number:
+          type: string
+        routing_code:
+          type: string
+          description: BIC/SWIFT code or local routing code
+        country:
+          type: string
+
+    CryptoWallet:
+      type: object
+      properties:
+        address:
+          type: string
+        network:
+          type: string
+          enum: [ethereum, polygon, tron, solana]
+        currency:
+          type: string
+          enum: [USDC, USDT]
+
+    PaymentIntentResponse:
+      type: object
+      properties:
+        payment_intent_id:
+          type: string
+        status:
+          type: string
+          enum: [QUEUED, COMPLIANCE_REVIEW, AGENT_DECIDING, EXECUTING, COMPLETED, FAILED, BLOCKED]
+        agent_decision:
+          type: object
+          properties:
+            rail_selected:
+              type: string
+            rationale:
+              type: string
+            estimated_fee_usd:
+              type: number
+            estimated_settlement_time:
+              type: string
+        created_at:
+          type: string
+          format: date-time
+
+    PaymentIntentDetail:
+      allOf:
+        - $ref: '#/components/schemas/PaymentIntentResponse'
+        - type: object
+          properties:
+            execution:
+              type: object
+              properties:
+                rail_used:
+                  type: string
+                transaction_reference:
+                  type: string
+                  description: SWIFT UETR or blockchain tx hash
+                fee_usd:
+                  type: number
+                fx_rate:
+                  type: number
+                settled_at:
+                  type: string
+                  format: date-time
+            retries:
+              type: array
+              items:
+                type: object
+                properties:
+                  attempt:
+                    type: integer
+                  rail:
+                    type: string
+                  failure_reason:
+                    type: string
+                  timestamp:
+                    type: string
+
+    OverrideRequest:
+      type: object
+      properties:
+        action:
+          type: string
+          enum: [APPROVE, REJECT, FORCE_RAIL]
+        force_rail:
+          type: string
+          enum: [SWIFT, SEPA, USDC_POLYGON, USDC_ETHEREUM, USDT_TRON]
+        reviewer_id:
+          type: string
+        notes:
+          type: string
+
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    ComplianceError:
+      type: object
+      properties:
+        code:
+          type: string
+          enum: [SANCTIONS_HIT, AML_HIGH_RISK, JURISDICTION_BLOCKED]
+        message:
+          type: string
+        case_id:
+          type: string
+          description: Compliance case reference for appeals
