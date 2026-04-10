@@ -14,6 +14,10 @@ servers:
   - url: https://sandbox.api.yourcompany.com/v1
     description: Sandbox
 
+security:
+  - BearerAuth: []
+  - ApiKeyAuth: []
+
 paths:
   /agent/payments:
     post:
@@ -23,6 +27,9 @@ paths:
         select the optimal rail, execute, and reconcile — returning status updates
         via webhook or polling.
       operationId: createPaymentIntent
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
       requestBody:
         required: true
         content:
@@ -60,17 +67,49 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid authentication credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorized for this operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '422':
           description: Compliance block — sanctions or AML rejection
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ComplianceError'
+        '429':
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds until the rate limit resets
+            X-RateLimit-Limit:
+              schema:
+                type: integer
+            X-RateLimit-Remaining:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateLimitError'
 
   /agent/payments/{payment_intent_id}:
     get:
       summary: Get payment intent status
       operationId: getPaymentIntent
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: payment_intent_id
           in: path
@@ -84,14 +123,41 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaymentIntentDetail'
+        '401':
+          description: Missing or invalid authentication credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorized for this operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Payment intent not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RateLimitError'
 
   /agent/payments/{payment_intent_id}/override:
     post:
       summary: Override agent decision (human-in-the-loop)
       description: |
-        Force the agent to use a specific rail, or approve/reject 
+        Force the agent to use a specific rail, or approve/reject
         a flagged transaction requiring human review.
       operationId: overridePaymentIntent
+      security:
+        - BearerAuth: []
+        - ApiKeyAuth: []
       parameters:
         - name: payment_intent_id
           in: path
@@ -106,6 +172,23 @@ paths:
               $ref: '#/components/schemas/OverrideRequest'
 
 components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        JWT issued by the auth service. Include as:
+        Authorization: Bearer <token>
+        Tokens are scoped per merchant and expire after 1 hour.
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        Long-lived API key for server-to-server integrations.
+        Issued per merchant account. Rotate every 90 days.
+
   schemas:
     PaymentIntentRequest:
       type: object
@@ -113,12 +196,19 @@ components:
       properties:
         idempotency_key:
           type: string
-          description: Unique key to prevent duplicate payments
+          description: Unique key to prevent duplicate payments (UUID v4 recommended)
+          minLength: 1
+          maxLength: 128
+          pattern: '^[\w\-]+$'
         amount:
           type: object
+          required: [value, currency]
           properties:
             value:
               type: number
+              minimum: 0.01
+              maximum: 1000000
+              description: Payment amount. Must be positive and ≤ $1,000,000.
             currency:
               type: string
               enum: [USD, EUR, GBP, USDC, USDT]
@@ -152,20 +242,36 @@ components:
 
     BankAccount:
       type: object
+      required: [account_number, country]
       properties:
         account_number:
           type: string
+          description: IBAN or local account number
+          minLength: 8
+          maxLength: 34
+          pattern: '^[A-Z0-9]{8,34}$'
         routing_code:
           type: string
-          description: BIC/SWIFT code or local routing code
+          description: BIC/SWIFT code (8 or 11 chars) or local routing code
+          minLength: 8
+          maxLength: 11
+          pattern: '^[A-Z0-9]{8,11}$'
         country:
           type: string
+          description: ISO 3166-1 alpha-2 country code
+          minLength: 2
+          maxLength: 2
+          pattern: '^[A-Z]{2}$'
 
     CryptoWallet:
       type: object
+      required: [address, network, currency]
       properties:
         address:
           type: string
+          description: Blockchain wallet address
+          minLength: 26
+          maxLength: 62
         network:
           type: string
           enum: [ethereum, polygon, tron, solana]
@@ -246,14 +352,43 @@ components:
 
     Error:
       type: object
+      required: [code, message]
       properties:
         code:
           type: string
+          enum:
+            - INVALID_REQUEST
+            - AUTHENTICATION_FAILED
+            - AUTHORIZATION_FAILED
+            - RATE_LIMIT_EXCEEDED
+            - COMPLIANCE_BLOCKED
+            - INSUFFICIENT_FUNDS
+            - DUPLICATE_PAYMENT
+            - PAYMENT_NOT_FOUND
+            - UNSUPPORTED_CORRIDOR
+            - INTERNAL_ERROR
         message:
           type: string
+        request_id:
+          type: string
+          description: Unique request identifier for support tracing
+
+    RateLimitError:
+      type: object
+      required: [code, message, retry_after_seconds]
+      properties:
+        code:
+          type: string
+          enum: [RATE_LIMIT_EXCEEDED]
+        message:
+          type: string
+        retry_after_seconds:
+          type: integer
+          description: How many seconds to wait before retrying
 
     ComplianceError:
       type: object
+      required: [code, message, case_id]
       properties:
         code:
           type: string
@@ -263,3 +398,6 @@ components:
         case_id:
           type: string
           description: Compliance case reference for appeals
+        request_id:
+          type: string
+          description: Unique request identifier for support tracing

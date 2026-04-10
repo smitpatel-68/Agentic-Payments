@@ -10,10 +10,12 @@ Usage:
 """
 
 import argparse
-import random
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 from datetime import datetime, timezone
+
+logger = logging.getLogger("agentic_payments.corridor")
 
 # ─────────────────────────────────────────────
 # Corridor Data
@@ -126,6 +128,7 @@ def compare_rails(corridor_key: str, amount_usd: float, speed_priority: str = "b
 
     corridor = CORRIDORS.get(corridor_key)
     if not corridor:
+        logger.warning("unknown_corridor requested: %s", corridor_key)
         print(f"  ⛔ Corridor {corridor_key} not found.")
         return
 

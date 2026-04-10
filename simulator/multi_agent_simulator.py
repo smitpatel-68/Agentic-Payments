@@ -11,12 +11,53 @@ Usage:
     python multi_agent_simulator.py --demo
 """
 
-import random
-import time
 import json
+import logging
+import re
+import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional, Dict
+
+# ─────────────────────────────────────────────
+# Logging & Security Helpers
+# ─────────────────────────────────────────────
+
+_handler = logging.StreamHandler()
+_handler.setFormatter(logging.Formatter("%(message)s"))
+logger = logging.getLogger("agentic_payments")
+logger.setLevel(logging.INFO)
+logger.addHandler(_handler)
+logger.propagate = False
+
+VALID_PRIORITIES = {"CRITICAL", "HIGH", "NORMAL", "LOW"}
+_CORRIDOR_RE = re.compile(r"^[A-Z]{3}_[A-Z]{3}$")
+
+
+def _mask(value: str, visible: int = 4) -> str:
+    """Return a partially masked string to avoid logging full PII values."""
+    if not value:
+        return "***"
+    return value[:visible] + "***" if len(value) > visible else "***"
+
+
+def _log_payment(result: "PaymentResult", request: "PaymentRequest", merchant_id: str) -> None:
+    """Write a structured JSON audit log entry with PII-masked fields."""
+    logger.info(json.dumps({
+        "event": "payment_processed",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payout_id": result.payout_id,
+        "status": result.status,
+        "agent_id": result.agent_id,
+        "corridor": request.corridor,
+        "amount_usd": result.amount,
+        "beneficiary_id": _mask(request.beneficiary_id),
+        "beneficiary_name": _mask(request.beneficiary_name),
+        "reference_id": request.reference_id,
+        "merchant_id": merchant_id,
+    }))
+
 
 # ─────────────────────────────────────────────
 # Models
@@ -70,6 +111,30 @@ class PaymentRequest:
     reference_id: str
     priority: str  # CRITICAL, HIGH, NORMAL, LOW
     due_date: Optional[str] = None
+
+    def __post_init__(self):
+        if self.amount <= 0:
+            raise ValueError(f"amount must be positive, got {self.amount}")
+        if self.amount > 1_000_000:
+            raise ValueError(f"amount {self.amount} exceeds maximum single-payment of $1,000,000")
+        if self.priority not in VALID_PRIORITIES:
+            raise ValueError(f"priority must be one of {VALID_PRIORITIES}, got {self.priority!r}")
+        if not _CORRIDOR_RE.match(self.corridor):
+            raise ValueError(f"corridor must match XXX_XXX format, got {self.corridor!r}")
+        if self.due_date is not None:
+            try:
+                datetime.fromisoformat(self.due_date)
+            except ValueError as exc:
+                raise ValueError(f"due_date must be ISO 8601 format: {exc}") from exc
+        for fname, val in [
+            ("agent_id", self.agent_id),
+            ("beneficiary_id", self.beneficiary_id),
+            ("reference_id", self.reference_id),
+        ]:
+            if not val or len(val) > 128:
+                raise ValueError(f"{fname} must be 1-128 characters")
+        if not self.beneficiary_name or len(self.beneficiary_name) > 256:
+            raise ValueError("beneficiary_name must be 1-256 characters")
 
 @dataclass
 class PaymentResult:
@@ -197,7 +262,14 @@ def calculate_priority(request: PaymentRequest) -> float:
 # ─────────────────────────────────────────────
 
 def process_payment(pool: AgentPool, wallet: AgentWallet, request: PaymentRequest, merchant_id: str = "merch_global") -> PaymentResult:
-    payout_id = f"po_{''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', k=10))}"
+    """Public entry point: execute payment and emit a structured audit log."""
+    result = _execute_payment(pool, wallet, request, merchant_id)
+    _log_payment(result, request, merchant_id)
+    return result
+
+
+def _execute_payment(pool: AgentPool, wallet: AgentWallet, request: PaymentRequest, merchant_id: str) -> PaymentResult:
+    payout_id = f"po_{''.join(secrets.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789') for _ in range(10))}"
     rationale = []
     checks = {}
 
